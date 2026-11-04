@@ -1,0 +1,612 @@
+% main.tex -- first full draft. IEEEtran conference format.
+% Rules for this draft:
+%  * Every number comes from the FYP report or from files in project/.
+%  * Anything not yet measured is a \todo{} with the experiment that is needed.
+%  * Unverified citations are marked "% UNVERIFIED" in refs.bib.
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO:} #1\textbf{]}}}
+\input{figures/fit.tex}
+
+\begin{document}
+
+\title{A Low-Cost ESP32/J1939 Testbed for CAN Anti-Theft Security:\\
+Why Transport-Layer Encryption Fails Where In-Frame Authentication Fits}
+
+% MERCon is double-blind: remove names before submission.
+\author{\IEEEauthorblockN{E.~I.~M.~Ranaweera}
+\IEEEauthorblockA{\todo{affiliation and email; remove for double-blind review}}}
+
+\maketitle
+
+\begin{abstract}
+Thieves now steal cars by injecting messages into the Controller Area Network (CAN) through exposed wiring, such as a headlight harness.
+CAN has no authentication, so a common idea is to \emph{encrypt} the bus.
+We test this idea on a low-cost testbed built from ESP32 microcontrollers, MCP2515 CAN controllers and a custom SAE J1939-21 transport stack.
+Our first design (Approach~A) encrypts a JSON payload with AES-128 and sends it as a J1939 Broadcast Announce Message (BAM) multi-frame transfer.
+On the testbed, a 10-byte command takes a median of 958.7\,ms from host to host, and a 200-byte command takes 3798.7\,ms.
+Latency rises by \fitslope\,ms per transport packet.
+This matches the mandated BAM packet spacing.
+The time on the wire is under 1\,\% of the total.
+So the cost comes from the transport choice, not from CAN or from cryptography.
+A code review also shows that the extra transport machinery adds attack surface: unauthenticated control frames can block transmission and exhaust memory.
+The key exchange as built does not protect the key.
+We argue that anti-theft on classic CAN is an \emph{authentication and freshness} problem.
+A SecOC-style truncated MAC with a freshness counter fits in one 8-byte frame.
+Confidentiality is practical only with the larger frames of CAN-FD.
+The in-frame baseline (Approach~B) is specified here; its measurements are future work and are marked as such.
+\end{abstract}
+
+\begin{IEEEkeywords}
+CAN bus security, SAE J1939-21, AUTOSAR SecOC, message authentication, automotive security, ESP32, measurement study, negative result.
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+Modern cars use the Controller Area Network (CAN) to connect their electronic control units (ECUs).
+CAN was designed for reliability and low cost.
+It was not designed for security.
+Any node on the bus can send any identifier, and receivers cannot tell who sent a frame~\cite{bozdal2020}.
+
+Attackers use this gap.
+Research has shown remote and local attacks on real vehicles for more than a decade~\cite{koscher2010,miller2015,woo2015}.
+More recently, thieves have reached the CAN wires through the headlight connector.
+They inject frames that tell the car a valid smart key is present~\cite{tindell2023}.
+No cryptographic break is needed.
+The car simply believes a message it cannot verify.
+
+A common first response is to \emph{encrypt} the bus.
+This was also the starting point of the undergraduate project behind this paper.
+That project built an AES-128 encrypted, multi-node broadcast system over J1939-21 transport.
+It worked as a demonstration.
+But a 20-byte command took about 950\,ms to cross the bus.
+
+This paper treats that result as data, not as a failure to hide.
+We ask a simple question: \emph{where does the time go, and what does that tell us about the right defence?}
+Our answer has two parts.
+First, almost all of the delay comes from the multi-frame transport protocol, not from cryptography or bus bandwidth.
+Second, the threat in CAN-injection theft is \emph{forgery}, not eavesdropping.
+Forgery is stopped by authentication and freshness.
+These fit inside a single classic CAN frame.
+Confidentiality none, unless the frame is larger, as in CAN-FD.
+
+\textbf{Contributions.}
+\begin{enumerate}
+\item A low-cost, open testbed: ESP32 + MCP2515 nodes, a custom J1939-21 BAM/TP stack, a sniffer node and a GSM alert path (Section~\ref{sec:testbed}).
+\item A measurement of an encrypt-then-transport design (Approach~A), with a simple timing model that explains the measured latency to within a few per cent (Section~\ref{sec:results}).
+\item A code-level threat analysis of the same design. It shows that the transport layer and the key exchange add attack surface (Section~\ref{sec:threats}).
+\item A specification and test plan for an in-frame, SecOC-style baseline (Approach~B) for a head-to-head comparison (Sections~\ref{sec:defences} and~\ref{sec:method}).
+\end{enumerate}
+
+We do \emph{not} propose new cryptography.
+We do not claim that the original design is secure.
+The negative result is the contribution.
+
+%=====================================================================
+\section{Background and Related Work}
+%=====================================================================
+\subsection{Classic CAN and its weaknesses}
+A classic CAN frame carries at most 8 data bytes~\cite{iso11898_1}.
+Frames carry an identifier but no sender address and no authentication.
+Bozdal \emph{et al.} summarise the core weaknesses: no authentication, no confidentiality and no availability guarantee~\cite{bozdal2020}.
+The CRC only detects transmission errors.
+A forged frame with a valid CRC is accepted by every node.
+
+\subsection{Multi-frame transport: ISO-TP and J1939-21}
+Payloads longer than 8 bytes need a transport protocol.
+ISO-TP (ISO 15765-2) is used for diagnostics and is point-to-point~\cite{iso15765_2}.
+SAE J1939-21 offers two modes~\cite{sae_j1939_21}.
+Connection mode (RTS/CTS) is point-to-point.
+The Broadcast Announce Message (BAM) sends a payload to all nodes.
+A BAM transfer starts with one connection-management frame (TP.CM\_BAM).
+It gives the total size, the number of packets and the PGN.
+Data then follow in TP.DT frames.
+Each TP.DT frame carries a sequence number and 7 payload bytes.
+The standard asks the sender to space BAM data packets 50--200\,ms apart~\cite{sae_j1939_21}.
+% UNVERIFIED spacing: confirmed only via secondary sources; check SAE J1939-21 clause.
+So a BAM transfer of $k$ packets takes at least about $50k$\,ms.
+This rule is the root of our main result.
+
+\subsection{Attacks on J1939 transport}
+J1939 transport is itself a known target.
+Mukherjee \emph{et al.} showed denial-of-service attacks on the J1939 transport protocol on a three-ECU testbed~\cite{mukherjee2016}.
+Chatterjee \emph{et al.} extended this work.
+They include BAM-based blocking of multi-packet traffic and connection exhaustion, tested on a real truck~\cite{chatterjee2023}.
+Murvay and Groza analysed J1939 shortcomings and proposed authentication-based countermeasures~\cite{murvay2018}.
+Our code findings in Section~\ref{sec:threats} are instances of these known classes.
+We report them because they show how a security add-on can \emph{increase} attack surface.
+
+\subsection{Defences on CAN}
+Most CAN defences aim at authentication.
+AUTOSAR Secure Onboard Communication (SecOC) adds a truncated MAC and a (possibly truncated) freshness value to a protected PDU~\cite{autosar_secoc}.
+Its profiles include a 24-bit MAC with an 8-bit truncated freshness value.
+% Profile numbers from secondary sources; recheck in the official document.
+vatiCAN adds HMAC-based authentication that stays compatible with legacy nodes; its prototype adds less than 4\,ms of latency~\cite{nurnberger2016}.
+LeiA is a lightweight, AUTOSAR-compatible authentication protocol based on counters and per-node session keys, with a security proof~\cite{radu2016}.
+CANAuth uses out-of-band bits (CAN+) to carry authentication data~\cite{vanherrewege2011}.
+CANcrypt offers authentication and optional encryption with grouping of devices~\cite{pfeiffer2017}.
+Woo \emph{et al.} proposed a CAN security protocol after a wireless attack on a connected car~\cite{woo2015}.
+These works agree on one point: on classic CAN, the frame budget goes to authentication first.
+
+\subsection{Group key exchange}
+Burmester and Desmedt (BD) proposed a two-round group key exchange based on Diffie--Hellman~\cite{burmester1994}.
+Plain BD gives no authentication, so an active attacker can sit in the middle.
+Katz and Yung gave a compiler that turns such a protocol into an authenticated group key exchange with a proof in the standard model~\cite{katz2003}.
+Their compiler adds a signature and a nonce round.
+This matters for us because the original project used plain, unauthenticated BD (Section~\ref{sec:threats}).
+
+\subsection{Gap}
+Prior work proposes and measures authentication schemes.
+We found fewer reports that measure the cost of the \emph{naive} design that many students and hobby projects try first: encrypt everything and tunnel it over a standard transport protocol.
+We also found few testbeds that are cheap, open and include J1939 transport.
+This paper fills that small gap.
+It does not compete with the schemes above.
+\todo{Short targeted search for prior low-cost CAN/J1939 security testbeds (e.g.\ the ``CAN bus security testbed framework'' paper in submissions/Report/papers/) and cite the closest two.}
+
+%=====================================================================
+\section{Testbed Design}\label{sec:testbed}
+%=====================================================================
+\subsection{Hardware}
+Each node is an ESP32-WROOM-32 development board with an MCP2515 CAN controller module.
+The two are joined by SPI at 10\,MHz.
+A TXS0108E level shifter connects the 3.3\,V ESP32 to the 5\,V CAN module.
+The MCP2515 uses an 8\,MHz crystal and runs the bus at 500\,kbit/s.
+The bus is a twisted pair with 120\,$\Omega$ termination at both ends, set by jumpers on the modules.
+
+Three nodes emulate vehicle modules:
+\begin{itemize}
+\item an immobiliser module (IMM, source address 0x32), with one LED for ignition;
+\item a central locking module (CLM, 0x52), with LEDs for the doors;
+\item a keyless-entry and alarm module (KLE, 0x42), with a SIM900A GSM module.
+\end{itemize}
+A fourth node (0x72) acts as a sniffer and test tool.
+The GSM module publishes alerts over GPRS to an MQTT broker, and Home Assistant shows them on a phone.
+\todo{Bill of materials with unit prices (ESP32, MCP2515, TXS0108E, SIM900A) to support the ``low-cost'' claim. Use receipts or a dated supplier listing.}
+
+\subsection{Firmware: custom J1939-21 stack}
+We found no complete J1939 stack for ESP32 with MCP2515.
+So we wrote a C++ data-link layer for ESP-IDF and FreeRTOS.
+Some parts were adapted from an open-source library~\cite{malachi_j1939}.
+The stack supports single frames, TP.CM\_BAM, TP.DT and reassembly.
+It does not implement connection mode (RTS/CTS).
+
+Two FreeRTOS tasks run on each node.
+The receiver task reads frames from the MCP2515 and reassembles BAM sessions.
+The sender task reads lines from UART and sends them as a single frame (up to 8 bytes) or as a BAM transfer.
+On transmit, the stack sends the TP.CM\_BAM frame, waits 10\,ms, and then sends each TP.DT frame followed by a 50\,ms delay.
+This is the minimum spacing allowed for BAM.
+To save RAM, the stack uses only six session numbers in round-robin order.
+It drops a session after 1\,s without activity or on an out-of-order packet.
+The UART line buffer is 1024 bytes.
+This limits one message to 1023 bytes, below the J1939 maximum of 1785 bytes.
+The report states that the largest \emph{encrypted} message was about 600 bytes.
+
+\subsection{Host application layer}
+The ESP32 ran the J1939 stack with little memory to spare.
+So encryption, key exchange and nonce tracking ran in Python on a host PC.
+Each node is linked to the PC by USB UART at 115200\,baud.
+This is a ``PC-in-the-loop'' design.
+We discuss its effect in Section~\ref{sec:threats}.
+
+\subsection{Attack and test tooling}
+The sniffer node logs all frames on the bus.
+In the original project it was used to check that payloads were unreadable on the bus and to try replays with old keys.
+Section~\ref{sec:method} lists the tests that the paper still needs.
+\todo{Describe the final released tool set once the experiments in EXPERIMENTS.md are done.}
+
+\subsection{Artefact}
+Firmware, host code and measurement scripts are in the project repository.
+\todo{Public artefact URL. Remove key databases and printed keys before release (Section~\ref{sec:threats}, F7).}
+
+%=====================================================================
+\section{Two Defences}\label{sec:defences}
+%=====================================================================
+\subsection{Approach A: encrypt, then transport (as built)}
+The host builds a JSON object, for example
+\begin{center}\texttt{\{"n":"CLM","c":"s","d":<data>,"t":<nonce>\}}\end{center}
+Here \texttt{n} is the node, \texttt{c} the command, \texttt{d} the data and \texttt{t} a message counter.
+The host encrypts the JSON with AES-128 in ECB mode with PKCS\#7 padding.
+It then encodes the ciphertext as an ASCII hexadecimal string.
+The string goes over UART to the ESP32.
+The ESP32 sends the ASCII characters as a BAM transfer.
+The receiving ESP32 reassembles the bytes and prints them, again in hexadecimal, to its host.
+The receiving host decodes and decrypts.
+
+This design has a large \emph{frame expansion}.
+For a 10-byte data field, the JSON is 50 bytes.
+Padding makes it 64 bytes.
+Hex encoding doubles it to 128 bytes.
+That needs 19 TP.DT packets plus one TP.CM frame, so 20 CAN frames carry 10 bytes of data.
+Table~\ref{tab:latency} gives the numbers for all tested sizes.
+
+Keys come from a group key exchange.
+The project describes it as Burmester--Desmedt over a 1024-bit MODP group.
+The key is hashed with SHA-256, and the first 16 bytes are the AES key.
+Keys are renewed after a set number of messages.
+Section~\ref{sec:threats} shows that the code differs from this description in two important ways.
+
+For a fair comparison, Approach~A must be repaired before it is measured again.
+ECB will be replaced by AES-GCM, an authenticated mode~\cite{nist80038d}.
+The ciphertext will be sent as raw bytes, not hex.
+\todo{Implement A$'$ (AES-128-GCM, raw bytes, 96-bit nonce from a 64-bit counter, 16-byte tag) and re-measure with the harness in Section~\ref{sec:method}.}
+
+\subsection{Approach B: in-frame authentication (specified, not yet built)}
+Approach~B follows the SecOC idea~\cite{autosar_secoc}.
+Each security-relevant command fits in \emph{one} classic CAN frame:
+\[
+\underbrace{\text{data}}_{4\,\mathrm{B}} \;\|\; \underbrace{\text{FV}_{\mathrm{trunc}}}_{1\,\mathrm{B}} \;\|\; \underbrace{\text{MAC}_{\mathrm{trunc}}}_{3\,\mathrm{B}}
+\]
+The MAC is AES-128-CMAC~\cite{rfc4493}.
+It is computed over the CAN identifier, the data and the \emph{full} 64-bit freshness value, then truncated to 24 bits.
+Only the low 8 bits of the freshness value are sent.
+The receiver rebuilds the full value from its own counter.
+It accepts a frame only if the MAC verifies \emph{and} the freshness value is newer than the last accepted one.
+This blocks both forgery and replay.
+
+Key setup is \emph{off} the hot path.
+It runs at ignition or on a long timer, not per message.
+For the group key we will use authenticated BD in the Katz--Yung style~\cite{katz2003}: each node signs its BD messages with a long-term identity key.
+Session keys for each message type are then derived from the group key.
+
+A 24-bit MAC gives a forgery chance of $2^{-24}$ per attempt.
+At 500\,kbit/s, a bus saturated with 8-byte extended frames carries at most about 3800 frames per second (131 bits per frame, before stuffing).
+So a blind forgery would need about $2^{24}/3800 \approx 4400$\,s of full bus load on average.
+That load is easy to detect.
+A receiver should still rate-limit MAC failures and raise an alert.
+
+\subsection{Frame budget: classic CAN versus CAN-FD}
+Table~\ref{tab:budget} shows why the two goals need different frame sizes.
+On classic CAN, a 3-byte MAC and a 1-byte counter already use half of the frame.
+An AES-GCM nonce and a full 16-byte tag do not fit at all.
+So encryption on classic CAN forces multi-frame transport, and multi-frame transport brings the BAM delay.
+On CAN-FD, a 64-byte frame can hold the data, a counter and a full GCM tag in one frame.
+The nonce can be built from the identifier and the counter, so it need not be sent.
+
+\begin{table}[t]
+\centering
+\caption{Frame budget per frame (analytical). FV: freshness value.}
+\label{tab:budget}
+\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{@{}lccc@{}}
+\toprule
+Scheme & Frame & Overhead & Data left \\
+\midrule
+CAN, B (24b MAC, 8b FV) & 8\,B & 4\,B & 4\,B \\
+CAN, GCM (16\,B tag) & 8\,B & $\ge$16\,B & none \\
+FD, GCM (16\,B tag, 8\,B FV) & 64\,B & 24\,B & 40\,B \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Evaluation Method}\label{sec:method}
+%=====================================================================
+\subsection{What was measured (Approach A)}
+The original project measured latency with a Python script on the host.
+For each message, the host script:
+(1)~builds a JSON message whose data field has a set size,
+(2)~encrypts it,
+(3)~writes it to the UART of the sending ESP32 and records the time, and
+(4)~waits on the UART of the receiving ESP32 until the reassembled message arrives, and records the time again.
+So each sample covers one bus transfer plus two UART hops.
+The CSV column is named ``round-trip latency''.
+The code path, however, shows one bus transfer from node to node.
+\todo{Confirm with the author that the echo responder was \emph{not} running during these runs, so the samples are one-way (PC$\to$A$\to$bus$\to$B$\to$PC).}
+
+The data-field sizes were 10, 50, 150 and 200 bytes.
+Each size had 50 messages, sent with 50\,ms between messages.
+Each size was one run on one sender/receiver pair.
+The host used \texttt{time.time()} for timing.
+\todo{Record the host OS and Python version, and the FreeRTOS tick rate (the \texttt{sdkconfig} is not in the repository).}
+
+The report gives ``about 950\,ms for 20 bytes''.
+The repository holds the 10-byte file, not a 20-byte file.
+Under the frame model above, 10 and 20 data bytes both pad to 64 bytes and give 19 packets.
+So the two numbers describe the same packet count.
+\todo{Find or re-run the 20-byte data set so the paper cites a file that exists.}
+
+\subsection{Metrics}
+We report the median, a 95\,\% bootstrap confidence interval of the median (10\,000 resamples), the standard deviation and the range.
+We compare the medians with a simple model:
+\begin{equation}
+L(k) \approx 10\,\mathrm{ms} + 50\,\mathrm{ms}\cdot k,
+\label{eq:model}
+\end{equation}
+where $k$ is the number of TP.DT packets.
+The constants are the delays in the transmit code.
+We also give the time the frames spend on the wire.
+We use 131 bits for an 8-byte extended frame, including inter-frame space and excluding bit stuffing.
+
+\subsection{Planned head-to-head (A$'$ versus B)}
+The comparison is not yet done.
+The full plan is in \texttt{EXPERIMENTS.md}.
+In short:
+\begin{itemize}
+\item \textbf{Payload sizes:} 1, 2, 4 bytes (B, one frame) and 8, 16, 32, 64, 128, 256 bytes (A$'$).
+\item \textbf{Nodes:} 2, 3 and 4 active nodes, plus the sniffer.
+\item \textbf{Background load:} 0\,\%, 30\,\% and 60\,\% bus load from the sniffer node.
+\item \textbf{Repetitions:} at least 1000 messages per cell, in 5 separate runs after a power cycle.
+\item \textbf{Timing:} GPIO toggles at each stage, captured by one logic analyser, so all stages share one clock. Host timing uses \texttt{time.perf\_counter()}.
+\item \textbf{Crypto location:} host (as now) and on the ESP32 hardware AES unit, so the PC cost can be measured and removed.
+\item \textbf{Statistics:} median, 95th and 99th percentile, bootstrap CIs; Mann--Whitney U test between A$'$ and B per cell.
+\item \textbf{Security tests:} forged frame, replayed frame, and an active man-in-the-middle on the key exchange, each with and without the defence. Report the acceptance rate over at least 1000 attempts.
+\end{itemize}
+
+%=====================================================================
+\section{Results}\label{sec:results}
+%=====================================================================
+\subsection{Approach A latency}
+Table~\ref{tab:latency} and Fig.~\ref{fig:latency} show the measured latency for Approach~A.
+The 10-byte case has a median of 958.7\,ms.
+The 200-byte case has a median of 3798.7\,ms.
+Spread within each size is small; the standard deviation is between 1.3 and 4.6\,ms.
+All 50 messages arrived in every run.
+
+\begin{table*}[t]
+\centering
+\caption{Approach A latency, from the four CSV files in the repository ($n=50$ per row).
+``Bus bytes'' is the ASCII-hex string sent as BAM.
+Model is Eq.~\eqref{eq:model}. Wire time is for $k+1$ frames at 500\,kbit/s.}
+\label{tab:latency}
+\input{figures/latency_table.tex}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/latency_vs_packets.pdf}
+\caption{Approach A latency against the number of TP.DT packets. Dots: 50 samples per size. Dashed: the model in Eq.~\eqref{eq:model}. Dotted: time on the wire.}
+\label{fig:latency}
+\end{figure}
+
+\subsection{Where the time goes}
+A least-squares fit of the four medians gives
+$L \approx \fitintercept + \fitslope\,k$\,ms ($R^2 = \fitrsq$).
+The slope is close to the 50\,ms packet delay in the code.
+The model in Eq.~\eqref{eq:model} is within 0.1--2.3\,\% of every median.
+The remaining 1.7\,ms per packet is likely due to the FreeRTOS tick, SPI transfers and the UART output.
+\todo{Confirm the per-packet residual with GPIO timestamps on a logic analyser.}
+
+The wire time is tiny by comparison.
+Twenty frames for the 10-byte case occupy the bus for about 5.2\,ms.
+That is 0.5\,\% of the measured latency.
+During a transfer the bus is idle more than 99\,\% of the time.
+So the bus is not the bottleneck.
+The pacing rule of BAM is.
+
+The cryptography is also not the bottleneck.
+The recorded encryption time was zero in 48--49 of 50 samples per size.
+This means it was below the resolution of the host timer.
+The one non-zero first sample (9.3\,ms for 10 bytes) is probably a one-time start-up cost.
+
+Frame expansion makes this worse.
+JSON framing, padding and hex encoding turn 10 bytes of data into 128 bytes on the bus, a factor of 12.8.
+Every 7 extra bytes costs about 50\,ms.
+Sending raw bytes instead of hex would halve $k$.
+It would not change the order of magnitude.
+
+\subsection{Head-to-head A$'$ versus B}
+\todo{Main result figure: latency CDF of A$'$ and B for each payload size, 3 nodes, 0\,\% load. Needs the experiments in EXPERIMENTS.md, steps 1--4.}
+
+Until it is measured, we can only state the expected size of B.
+One 8-byte frame takes about 0.26\,ms on the wire at 500\,kbit/s.
+B needs no transport pacing.
+Its latency should therefore be set by the MAC computation and by the node software, not by the bus.
+vatiCAN reported less than 4\,ms of added latency on real hardware~\cite{nurnberger2016}.
+These are expectations, not results.
+
+\subsection{Bus load and node count}
+\todo{Bus utilisation and latency for 2, 3 and 4 nodes with A$'$ and B, at 0/30/60\,\% background load (EXPERIMENTS.md step 4).}
+
+\subsection{Attack resistance}
+The original project reports that the sniffer could not read payloads on the bus and that old messages failed after a key change.
+It does not give counts.
+Section~\ref{sec:threats} explains why these checks do not show protection against forgery or replay.
+\todo{Acceptance rate of forged, replayed and MITM-key-exchange messages for A$'$ and B (EXPERIMENTS.md steps 5--6). At least 1000 attempts each.}
+
+%=====================================================================
+\section{Threat Analysis and Limitations}\label{sec:threats}
+%=====================================================================
+We reviewed the firmware and host code of Approach~A, as stored in the repository.
+These findings come from reading code.
+None was tested on the hardware for this paper.
+Table~\ref{tab:findings} gives a summary.
+Most of them belong to classes that are already known~\cite{mukherjee2016,chatterjee2023}.
+We report them for one reason.
+They show that a security add-on built on a transport protocol can make the system \emph{less} safe than before.
+
+\begin{table}[t]
+\centering
+\caption{Code-review findings for Approach A.}
+\label{tab:findings}
+\begin{tabular}{@{}clp{4.6cm}@{}}
+\toprule
+ID & Layer & Finding \\
+\midrule
+F1 & Key exch. & Group key is computable from public messages \\
+F2 & Key exch. & 768-bit group; no authentication \\
+F3 & Crypto & AES-ECB, no MAC \\
+F4 & Freshness & Old counters are not rejected \\
+F5 & J1939 & Forged TP.CM\_BAM blocks local transmit \\
+F6 & J1939 & Unbounded reassembly memory \\
+F7 & Host & Keys printed and stored in clear \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Key exchange (F1, F2)}
+\textbf{F1.}
+The code calls its protocol Burmester--Desmedt, but it does not follow BD.
+In round one, node $i$ broadcasts $z_i = g^{x_i}$.
+In round two, it broadcasts $t_i = z_{i+1}^{x_i} = g^{x_i x_{i+1}}$.
+Every node then sets the key to $K = \prod_i t_i$.
+All $t_i$ travel on the bus in clear JSON.
+So $K$ is a product of public values.
+Anyone who can read the bus during a key exchange can compute it.
+This includes a purely passive listener.
+Real BD broadcasts $X_i = (z_{i+1}/z_{i-1})^{x_i}$ instead~\cite{burmester1994}.
+It reaches the same key, $g^{x_1x_2 + x_2x_3 + \dots}$, without exposing the single terms.
+Key rotation does not help, because each new key leaks in the same way.
+
+\textbf{F2.}
+The modulus in the code is named \texttt{MODP\_1024\_P}.
+Its value is in fact the 768-bit Oakley Group~1 prime~\cite{rfc2409}, not the 1024-bit Group~2 prime.
+We checked this by computing the prime from its definition.
+Discrete logarithms in a 768-bit prime field have been computed in public~\cite{kleinjung2017}.
+Even a correct BD in this group would be weak.
+Also, the key exchange messages carry no signature, so an active attacker can run a man-in-the-middle attack.
+Approach~B therefore uses an authenticated group key exchange~\cite{katz2003} in a larger group (for example X25519 or a 2048-bit or larger MODP group).
+
+\subsection{Encryption and freshness (F3, F4)}
+\textbf{F3.}
+AES-ECB encrypts equal blocks to equal ciphertext.
+It also gives no integrity.
+Blocks can be cut, reordered or replayed between messages, and the receiver cannot detect this.
+The report chose ECB so that blocks could be decrypted independently.
+But BAM already delivers the whole message, in order, or nothing.
+So ECB has no benefit here.
+
+\textbf{F4.}
+The receive path decrypts a message, reads its counter and updates the local counter if the new value is higher.
+It does not reject a message whose counter is old.
+The decrypted message is still printed as received data.
+So the counter is tracked but not enforced.
+After a key change, the counters also restart at zero.
+The report states that replay was mitigated.
+The code we reviewed does not support that claim.
+\todo{Confirm F4 on the testbed: replay a captured frame sequence and record whether the receiving host accepts it (EXPERIMENTS.md step 6).}
+
+\subsection{Transport layer (F5, F6)}
+These two findings support our main point.
+The multi-frame transport is not only slow.
+Its control frames are also unauthenticated, and the receiver trusts them.
+
+\textbf{F5.}
+When a node receives a TP.CM\_BAM frame from \emph{any} source address, it marks the bus as busy.
+It sets a release time of $200 \cdot k_{\mathrm{decl}} + 500$\,ms, where $k_{\mathrm{decl}}$ is the packet count in the frame.
+If the field holds 0 or 255, the code replaces it with $\lceil \text{size}/7 \rceil$, using the declared size.
+While the flag is set, the node's own sender holds back.
+A multi-frame send gives up after 10 retries of 200\,ms.
+Queued messages are dropped after 5\,s.
+So one forged control frame can stop a node from sending its own messages, and some of those messages are lost.
+For $k_{\mathrm{decl}} = 254$, the formula gives about 51\,s.
+The stale-session cleanup (1\,s without TP.DT) can clear the flag earlier.
+So the real blackout depends on which timer fires first.
+It must be measured.
+A local ``bus busy'' flag is not needed for correctness on CAN, because arbitration already handles access.
+This flag turns a broadcast message into a remote off switch.
+Chatterjee \emph{et al.} describe related BAM-based blocking on real J1939 ECUs~\cite{chatterjee2023}.
+\todo{Measure the transmit blackout caused by one forged TP.CM\_BAM on the testbed, with and without the fix (EXPERIMENTS.md step 7).}
+
+\textbf{F6.}
+On each TP.CM\_BAM, the receiver reserves a buffer of the declared message size.
+The size field is 16 bits, so up to 65\,535 bytes can be requested.
+The J1939 limit is 1785 bytes, but the code does not check it.
+The code also does not check that the packet count matches the size.
+Sessions are keyed by session number and source address.
+There is no global limit on how many may be open at once.
+An ESP32-WROOM-32 has only a few hundred kilobytes of RAM.
+A handful of such requests could exhaust the heap and stop the node.
+\todo{Measure free heap on the ESP32 before and after a bounded number of oversized TP.CM\_BAM frames, and record whether the node resets (EXPERIMENTS.md step 7). Do not guess the number.}
+
+\textbf{Fixes.}
+Bound the declared size to 1785 bytes.
+Reject a BAM whose packet count does not equal $\lceil \text{size}/7 \rceil$.
+Limit the number of open sessions per source and in total.
+Remove the local bus-busy flag, or limit it to the node's own transfers.
+Most importantly, do not put security traffic on the transport layer at all.
+Approach~B needs no transport.
+
+\subsection{Key handling on the host (F7)}
+The CLM host command handler prints the reloaded AES key in hex to standard output.
+Other paths also print private exponents, shared secrets and derived keys.
+The host stores private exponents and derived keys in clear in SQLite files.
+Copies of these test databases are in the project repository.
+Before release, these files must be removed and the print statements deleted.
+On a real vehicle, keys belong in a hardware key store, not on a PC.
+
+\subsection{Measurement limitations}
+\begin{itemize}
+\item \textbf{PC in the loop.} Cryptography ran on a host PC. The latency includes two UART hops at 115200\,baud and host scheduling. For Approach~A this is small next to the BAM delay. For Approach~B it would dominate, so B must run on the ESP32.
+\item \textbf{One run per size.} Each size was measured once, with 50 messages, on one node pair. We cannot report run-to-run variation.
+\item \textbf{Timer resolution.} The host timer could not resolve encryption time. Future runs will use \texttt{perf\_counter()} and GPIO timestamps.
+\item \textbf{Scale.} Only three nodes were tested. No real ECU was used.
+\item \textbf{Labels.} The data file names (10 bytes) and the report (20 bytes) differ, and the CSV calls a one-way path ``round-trip''. We have flagged both above.
+\item \textbf{Demo wiring.} In the demo, the LEDs on the actuator node are driven by a local UART command from its own host, not by a verified bus message. So the demo does not yet show an actuator that refuses forged commands.
+\end{itemize}
+
+%=====================================================================
+\section{Discussion: Lessons}
+%=====================================================================
+\textbf{Keep transport off the hot path.}
+BAM spaces packets by at least 50\,ms by design.
+Any command that needs more than one frame pays about 50\,ms per extra 7 bytes.
+For an unlock or ignition command, the only sensible size is one frame.
+
+\textbf{Theft needs authentication, not secrecy.}
+In CAN-injection theft, the attacker does not need to read anything.
+They need the car to \emph{accept} a forged command~\cite{tindell2023}.
+Encryption without a MAC does not stop this.
+A MAC with a freshness value does.
+It fits in a classic frame.
+
+\textbf{Confidentiality needs bigger frames.}
+If confidentiality is required, a single CAN-FD frame can carry the data, a counter and a full AES-GCM tag (Table~\ref{tab:budget}).
+On classic CAN, it pushes the design back into multi-frame transport.
+
+\textbf{More machinery, more attack surface.}
+The transport stack added two new availability problems (F5, F6).
+The key exchange added a key leak (F1).
+Each part was meant to add security.
+A smaller design has fewer places to fail.
+
+\textbf{Protect only what matters.}
+Only a few message types decide whether a car unlocks or starts.
+Authenticating only those keeps the bus load low.
+Other traffic can stay as it is.
+
+%=====================================================================
+\section{Future Work}
+%=====================================================================
+The next steps, in order, are:
+(1)~build Approach~B on the ESP32 with on-chip AES;
+(2)~rebuild Approach~A as A$'$ with AES-GCM and raw bytes;
+(3)~run the benchmark harness of Section~\ref{sec:method};
+(4)~replace the key exchange with an authenticated BD and test it against an active man-in-the-middle;
+(5)~measure F5 and F6 before and after the fixes;
+(6)~repeat with CAN-FD controllers, for example an MCP2518FD;
+(7)~test with a real ECU in the loop.
+\todo{Check that the MCP2518FD is a suitable, available CAN-FD part for ESP32 before naming it in the final version.}
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+We built a cheap CAN testbed and used it to test a common idea: encrypt the bus to stop theft.
+The design took about 0.96\,s to send a 10-byte command and 3.8\,s for 200 bytes.
+A simple model explains this.
+About 50\,ms per transport packet comes from the BAM pacing rule.
+The wire time and the cryptography are negligible.
+A code review then showed that the same design leaks its group key to a listener, does not enforce freshness, and lets a single forged control frame block a node.
+The lesson is plain.
+On classic CAN, anti-theft is an authentication and freshness problem.
+It should be solved inside one frame, with keys set up off the hot path.
+Confidentiality belongs on CAN-FD.
+The in-frame baseline and the head-to-head measurement are the next step.
+
+\section*{Acknowledgment}
+\todo{Supervisor and funding; remove for double-blind review.}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

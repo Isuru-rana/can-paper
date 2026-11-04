@@ -51,10 +51,14 @@ for r in rows:
     print(r)
 
 with open(os.path.join(OUT, "latency_table.tex"), "w") as f:
+    f.write("\\begin{tabular}{@{}cccccccc@{}}\n\\toprule\n"
+            "Data field (B) & JSON (B) & Bus bytes & TP.DT packets $k$ & Median [95\\% CI] (ms) & "
+            "SD (ms) & Model (ms) & Wire time (ms) \\\\\n\\midrule\n")
     for r in rows:
         f.write(f"{r['size']} & {r['json']} & {r['bus']} & {r['packets']} & "
                 f"{r['median']:.1f} [{r['lo']:.1f}, {r['hi']:.1f}] & {r['sd']:.1f} & "
                 f"{r['model']} & {r['wire']:.1f} \\\\\n")
+    f.write("\\bottomrule\n\\end{tabular}\n")
 with open(os.path.join(OUT, "fit.tex"), "w") as f:
     f.write(f"\\newcommand{{\\fitslope}}{{{b:.1f}}}\n\\newcommand{{\\fitintercept}}{{{a0:.0f}}}\n"
             f"\\newcommand{{\\fitrsq}}{{{1-ss_res/ss_tot:.4f}}}\n")
@@ -71,6 +75,6 @@ ax.plot(kk, [(k + 1) * 131 / 500.0 for k in kk], ":", lw=1.0, color="#2e7d32", l
 for r in rows:
     ax.annotate(f"{r['size']} B", (r["packets"], r["median"]), textcoords="offset points", xytext=(-22, 4))
 ax.set_xlabel("TP.DT packets per message"); ax.set_ylabel("Latency (ms)")
-ax.set_xlim(0, 80); ax.set_ylim(0, 4200); ax.legend(frameon=False, loc="upper left")
+ax.set_xlim(0, 80); ax.set_ylim(0, 4200); ax.legend(frameon=False, loc="center right")
 ax.grid(alpha=0.3, lw=0.4)
 fig.tight_layout(); fig.savefig(os.path.join(OUT, "latency_vs_packets.pdf"))
