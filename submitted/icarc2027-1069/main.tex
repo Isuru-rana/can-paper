@@ -1,0 +1,173 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage[hidelinks,pdftitle={End-to-End Latency Decomposition of Encrypted J1939 Broadcast Messaging for In-Vehicle CAN Anti-Theft Systems}]{hyperref}
+\usepackage{balance}
+
+\begin{document}
+
+\title{End-to-End Latency Decomposition of Encrypted J1939 Broadcast Messaging for In-Vehicle CAN Anti-Theft Systems}
+
+% % Set \anonymoustrue for double-blind review; keep \anonymousfalse for the published version.
+% \newif\ifanonymous
+% \anonymoustrue
+% \ifanonymous
+% \hypersetup{pdfauthor={Anonymous}}
+% \author{\IEEEauthorblockN{Anonymous Author(s)}
+% \IEEEauthorblockA{Affiliation withheld for review}}
+% \else
+% \hypersetup{pdfauthor={E. I. M. Ranaweera}}
+% \author{\IEEEauthorblockN{E. I. M. Ranaweera}
+% \IEEEauthorblockA{SLT-Mobitel Nebula Institute of Technology\\
+% Walisara, Sri Lanka\\
+% isururanaweera20@gmail.com}}
+% \fi
+
+\maketitle
+
+\begin{abstract}
+Modern vehicle theft increasingly exploits the in-vehicle Controller Area Network (CAN), whose frames are unauthenticated and unencrypted. A common research response encrypts commands at the application layer and fragments them over a multi-frame transport, but the end-to-end cost of this design is rarely measured on real hardware. We present an open, low-cost testbed that emulates a four-node vehicle security domain (immobilizer, remote keyless entry, body control, bus monitor) on ESP32 microcontrollers with MCP2515 CAN controllers, with a host application layer performing AES-128 encryption, message counters and a Burmester--Desmedt group key exchange over SAE~J1939-21 Broadcast Announce Message (BAM) transport. We measure one-way host-to-host latency for payloads of 10 to 200 bytes. A 10-byte command takes a median of 958.7\,ms, and latency is linear in the number of transport packets (51.7\,ms per packet), as the 50\,ms BAM inter-packet spacing implemented in the firmware predicts. Host-side cryptography and processing stay below the 1\,ms timer resolution in almost every sample (about $0.1\%$ of the total), and the computed bus time is under $1\%$. The cost is therefore set by transport pacing multiplied by payload inflation: JSON framing, padding and hex encoding expand a 10-byte command 12.8-fold to 128 wire bytes. We use this decomposition to analyze the security limitations of the prototype and to motivate a single-frame, AUTOSAR SecOC-aligned authentication path for latency-sensitive commands. Hardware, firmware, software and data will be released publicly.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Controller Area Network, CAN bus security, SAE J1939, vehicle anti-theft, in-vehicle network, broadcast authentication, latency measurement, testbed.
+\end{IEEEkeywords}
+
+\section{Introduction}
+The Controller Area Network (CAN) remains the dominant in-vehicle bus more than three decades after its introduction, and it was standardized for reliability rather than security~\cite{ISO11898}. Frames carry no sender authentication, no confidentiality, and no replay protection, so any node that reaches the bus can read every message and inject arbitrary ones. A decade of experimental work has shown that this is not a theoretical concern: researchers have taken adversarial control of production vehicles both with direct bus access~\cite{Koscher2010Experimental} and, later, entirely remotely through the vehicle's external interfaces~\cite{Checkoway2011Comprehensive,MillerValasek2015Remote}. In parallel, keyless-entry relay attacks have made vehicle theft a low-skill, low-cost activity: an attacker simply relays the authentication challenge between the key and the car~\cite{Francillon2011Relay}. More recently, thieves have injected spoofed smart-key messages directly into the CAN bus through an exposed headlight harness~\cite{Tindell2023CAN}. Surveys of the field conclude that the absence of encryption and authentication on CAN is the structural root of these problems~\cite{Bozdal2020Evaluation,Elkhail2021Vehicle}.
+
+A natural countermeasure is to retrofit cryptographic protection on Classical CAN without replacing existing silicon. Because a Classical CAN frame carries at most eight data bytes, two broad strategies have emerged. The first keeps commands inside a single frame and adds a short message authentication code (MAC), as in the AUTOSAR Secure Onboard Communication (SecOC) profiles~\cite{AUTOSAR2020SecOC} (Section~\ref{sec:related}). The second encrypts a larger message and fragments it across many frames with a transport protocol such as SAE~J1939-21~\cite{SAEJ1939}. It suits anti-theft use cases (immobilizer arming, lock state, alerts), where commands are infrequent and a shared group key simplifies key management, but its real cost on constrained hardware has not been measured carefully.
+
+This paper asks a deliberately narrow question: for an encrypted, group-keyed, J1939-transported anti-theft design built from commodity parts, \emph{which part of the end-to-end path dominates latency}? The answer matters because cryptography is often assumed to be the expensive part of securing an electronic control unit (ECU). We show, on real hardware, that for this class of design the transport layer dominates the host-side cryptographic cost by roughly three orders of magnitude. The dominance itself follows from the BAM pacing rule; what the measurements add is its size once payload inflation is included, and a validated per-packet cost model for design decisions. Concretely, our contributions are:
+
+\begin{itemize}
+\item \textbf{An open testbed} (Section~\ref{sec:method}) that emulates a four-node vehicle security domain on ESP32 + MCP2515 nodes with a host-side AES-128 application layer, message counters, and a Burmester--Desmedt~\cite{Burmester1994Secure} group key exchange over J1939-21 Broadcast Announce Message (BAM) transport. Hardware, firmware, host code, and data will be released publicly.
+\item \textbf{A latency characterization} (Section~\ref{sec:eval}) over payloads from 10 to 200 bytes, showing that end-to-end latency grows linearly with transport-packet count ($51.7$\,ms/packet, residuals within $\pm2$\,ms) and that host-side cryptographic and processing cost stays below about 1\,ms, about $0.1\%$ of the total.
+\item \textbf{A design analysis} (Sections~\ref{sec:eval}--\ref{sec:disc}) that attributes the latency to the transport layer's inter-packet software pacing and to payload inflation from text encoding, and that motivates a single-frame SecOC-aligned authentication path for latency-sensitive commands.
+\end{itemize}
+
+The system is a measurement platform, not a deployable secure product; Section~\ref{sec:disc} states the cryptographic weaknesses of the prototype and how they bound our claims.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Attacks motivating in-vehicle protection.}
+The experimental compromise of a production car by Koscher \textit{et al.}~\cite{Koscher2010Experimental} and its remote follow-up~\cite{Checkoway2011Comprehensive} established that CAN's lack of authentication is exploitable in practice, and the remote compromise of an unaltered vehicle~\cite{MillerValasek2015Remote} removed the assumption of physical access. Relay attacks on passive keyless-entry systems~\cite{Francillon2011Relay} target the theft scenario directly. Comprehensive surveys~\cite{Bozdal2020Evaluation,Elkhail2021Vehicle} catalog these attack surfaces and consistently identify missing confidentiality, authentication, and freshness as the core gaps.
+
+\textbf{Single-frame authentication.}
+The dominant defensive line adds authentication within the 8-byte frame budget. CANAuth~\cite{VanHerrewege2011CANAuth} appends a MAC using the out-of-band CAN+ channel; LiBrA-CAN~\cite{Groza2017LiBrA} and the earlier broadcast protocols of Groza and Murvay~\cite{Groza2013Efficient} use key-splitting and key-chains to make broadcast authentication affordable; vatiCAN~\cite{Nurnberger2016vatiCAN} retrofits HMAC-based authentication with a global nonce and reports sub-4\,ms message latency; and AUTOSAR SecOC~\cite{AUTOSAR2020SecOC} standardizes truncated-MAC-plus-freshness profiles now shipping in production ECUs. Woo \textit{et al.}~\cite{Woo2015Practical} combine a practical wireless attack with a CAN security protocol evaluated for authentication delay and bus load. These schemes prioritize keeping commands in a single frame precisely to avoid transport overhead---the overhead our measurements quantify for the alternative design point.
+
+\textbf{Encrypted multi-frame and group approaches.}
+Where commands or key material exceed eight bytes, a transport protocol is required. SAE~J1939-21~\cite{SAEJ1939} provides BAM-based broadcast fragmentation widely used in heavy-duty vehicles, and ISO~15765-2~\cite{ISO15765} serves the diagnostic case with a receiver-controlled minimum separation time. Group key agreement, such as the Burmester--Desmedt conference key distribution system~\cite{Burmester1994Secure}, lets a set of ECUs share one key for broadcast confidentiality. Higher-bandwidth buses such as CAN~FD~\cite{Hartwich2012CANFD} relax the frame-size constraint but do not remove the transport pacing that we show to be dominant on Classical CAN. Our work complements the protocol literature by supplying an open hardware platform and an end-to-end latency decomposition for the encrypted-broadcast design point, rather than a new cipher or MAC construction.
+
+\section{Testbed and Methodology}
+\label{sec:method}
+
+\subsection{Architecture}
+The testbed (Fig.~\ref{fig:testbed}) emulates a vehicle security domain with four nodes sharing one CAN bus: an immobilizer (IMMO, address \texttt{0x32}), a remote keyless entry and alarm module (RKE, \texttt{0x42}, with a SIM900A GSM module for out-of-band alerts), a body control module handling central locking (BCM, \texttt{0x52}), and a passive monitor node (MON, \texttt{0x72}) that acts as a bus sniffer, logger, and attacker model. Each functional node is a two-part stack: an ESP32-WROOM-32 with an MCP2515 CAN controller (8\,MHz crystal, SPI at 10\,MHz, TXS0108E level shifting) handling the data-link and physical layers, and a host program, connected over USB-UART, performing the cryptography and application logic. The bus runs Classical CAN at 500\,kbit/s over a twisted pair terminated with 120\,$\Omega$ at both ends. Alerts raised by the RKE node are additionally published over MQTT for remote monitoring.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{figures/fig_testbed.png}
+\caption{Testbed architecture. Four ESP32 + MCP2515 nodes share one Classical CAN bus at 500\,kbit/s; the host PC of each functional node (IMMO, RKE, BCM) performs AES-128 encryption and takes part in the group key exchange. The monitor node (MON) logs the bus and doubles as the passive attacker model.}
+\label{fig:testbed}
+\end{figure}
+
+\subsection{Message pipeline}
+A command is assembled on the host as a small JSON object
+$\{\texttt{n},\texttt{c},\texttt{d},\texttt{t}\}$ naming the source node, command, data, and a monotonically increasing counter~$t$. The object is encrypted with AES-128~\cite{NIST2001AES}, hex-encoded, and sent over UART to the ESP32, which transmits it on the bus as a J1939-21 BAM multi-frame transfer: one TP.CM (connection-management) frame announcing the transfer, followed by $\lceil S/7\rceil$ TP.DT (data) frames for an $S$-byte wire payload, since each TP.DT frame carries a one-byte sequence number and seven data bytes. The receiving ESP32 reassembles the session and passes the payload to its host, which hex-decodes, decrypts, checks the counter, and acts on the command. The full pipeline is shown in Fig.~\ref{fig:pipeline}. Cryptography is placed on the host because the ESP32 has little free memory once the J1939 stack is resident; this split is itself one of the design lessons examined in Section~\ref{sec:disc}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.80\columnwidth]{figures/fig_pipeline.png}
+\caption{End-to-end message pipeline. The host performs application-layer cryptography; the ESP32 firmware performs J1939-21 BAM fragmentation and reassembly. The inter-packet gap in BAM transmission is the dominant latency term (Section~\ref{sec:eval}).}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Group key exchange and freshness}
+The three functional hosts run a ring-structured group key exchange based on the Burmester--Desmedt conference key distribution system~\cite{Burmester1994Secure}: each participant broadcasts a public value and, in a second round, a combined term, and the agreed group secret is hashed with SHA-256 to derive a 128-bit AES key. As Section~\ref{sec:disc} explains, the second round as implemented departs from the original protocol. Keys are rotated after a configurable number of messages, triggered by the message counter. The counter also serves as a freshness value carried inside each encrypted command. These mechanisms define the measured workload; their adequacy is assessed in Section~\ref{sec:disc}.
+
+\subsection{Latency measurement}
+We measure one-way end-to-end latency with a dedicated host harness. One host process opens the UART ports of both the transmitting and the receiving node, so a single host clock times both ends. For each message the harness encrypts a command, writes it to the transmitting node, and records the time until the receiving node delivers the reassembled payload on its UART. The latency therefore covers host-to-ESP32 UART, J1939 BAM transmission on the bus, reassembly, and ESP32-to-host UART. The harness also records the AES encryption time and the host-side processing (decrypt and parse) time per message, using the host wall clock, whose resolution on the test machine is about 0.5--1\,ms. We sweep the application payload across $\{10, 50, 150, 200\}$ bytes, sending 50 messages per size on an otherwise idle bus, and report the median and sample standard deviation of the latency together with the per-message cryptographic and processing times. A fixed 16-byte test key is used so that measurements are not perturbed by concurrent key exchange. All reported numbers are from these runs. The CAN wire time quoted in Section~\ref{sec:eval} is a calculation from the known bit rate and frame count, and is labeled as such. Both UART links run at 115200\,baud, and the FreeRTOS tick rate is 100\,Hz.
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Latency versus payload and packet count}
+Table~\ref{tab:latency} reports the measured one-way end-to-end latency. Even a 10-byte command takes a median of $958.7$\,ms to arrive, and latency rises to $3798.7$\,ms at 200 bytes. The standard deviation is small (1.3--4.6\,ms), so the system is highly deterministic on an idle bus. Two structural facts explain the magnitudes. First, a 10-byte application command inflates to 128 bytes on the wire: the JSON wrapper, AES padding to a 16-byte boundary, and hex encoding together multiply the payload 12.8-fold, which in turn multiplies the number of transport frames. The relative inflation shrinks as the payload grows (2.6-fold at 200 bytes), so short commands, the anti-theft case, suffer most. Second, latency tracks the transport-packet count almost exactly.
+
+\begin{table}[t]
+\centering
+\caption{Measured one-way end-to-end latency (50 messages per size, idle bus). Wire bytes and TP.DT packet count follow from the J1939 fragmentation of the hex-encoded ciphertext.}
+\label{tab:latency}
+\begin{tabular}{rrrrr}
+\toprule
+Payload & Wire & TP.DT & Median & Std.\ dev. \\
+(B) & (B) & packets $N$ & (ms) & (ms) \\
+\midrule
+10  & 128 & 19 & \textbf{958.7}  & 2.40 \\
+50  & 192 & 28 & 1420.4 & 4.64 \\
+150 & 384 & 55 & 2818.8 & 1.27 \\
+200 & 512 & 74 & 3798.7 & 2.48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fitting the median latency to the number of TP.DT packets per message, $N$, gives
+\begin{equation}
+L(N) \;=\; 51.7\,N \;-\; 24.2 \quad [\text{ms}], \qquad R^2 > 0.9999,
+\label{eq:fit}
+\end{equation}
+shown in Fig.~\ref{fig:latpkt}. With four payload sizes the fit is a consistency check rather than a statistical result, but all residuals are within $\pm2$\,ms. The slope is expected: the firmware inserts a fixed $50$\,ms software delay between successive TP.DT frames, the minimum BAM spacing in the edition of J1939-21 we follow~\cite{SAEJ1939}, and the remaining $1.7$\,ms per packet is consistent with UART serialization of the seven extra bytes on both hops (about 1.2\,ms at 115200\,baud) plus SPI and scheduling overhead at a 100\,Hz FreeRTOS tick. The small negative intercept has no physical meaning; a fit through the origin gives $L\approx 51.2\,N$, within $1.5\%$ of every measurement. The finding is therefore not the slope itself but its consequence: with BAM pacing, every byte that the encoding adds to the wire payload costs about 7\,ms of latency, independent of how fast the cipher or the bus is.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.88\columnwidth]{figures/fig_latency_packets.png}
+\caption{One-way end-to-end latency versus the number of TP.DT packets per message. The measured medians lie on a straight line (\ref{eq:fit}) whose slope matches the 50\,ms BAM inter-packet gap; error bars (one standard deviation, at most 4.6\,ms) are smaller than the markers.}
+\label{fig:latpkt}
+\end{figure}
+
+\subsection{Where the time is spent}
+Fig.~\ref{fig:break} decomposes each message's latency into three contributions: host cryptographic-plus-processing time, the CAN wire time computed from the frame count at 500\,kbit/s, and the residual, which comprises the BAM pacing, both UART hops and firmware overhead. Encryption time reads zero in 194 of 200 samples and processing time in 188 of 200, which means both are usually below the host timer's resolution of about 0.5--1\,ms. The largest non-start-up values are 1.0\,ms for encryption and 2.6\,ms for processing. Cryptography and host processing therefore take about 1\,ms or less per message in typical cases (at most about $0.1\%$ of the total) and under $0.4\%$ even in the worst observed case. The one larger value, 9.3\,ms for the first 10-byte message, is a one-time start-up cost. The computed bus wire time, using the worst-case 0.32\,ms of a bit-stuffed extended frame with eight data bytes (0.26\,ms without stuffing), stays below $1\%$. More than $98\%$ of the latency at every payload size is in the residual, roughly three orders of magnitude above the host-side cryptographic cost.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.88\columnwidth]{figures/fig_latency_breakdown.png}
+\caption{Latency contributions per message on a logarithmic scale. The residual (BAM inter-packet gaps, UART hops and firmware overhead) dominates. Host crypto and processing are shown at their upper bound (the timer resolution, about 1\,ms); wire time is computed for worst-case bit stuffing.}
+\label{fig:break}
+\end{figure}
+
+\subsection{Functional validation}
+Multi-frame transfers (e.g.\ a 105-byte test message) were segmented and reassembled without loss, encrypted messages decrypted correctly, the message counter drove periodic key rotation, and GSM/MQTT alerts from the RKE node reached a remote dashboard. The ESP32's memory limited a single encrypted transfer to roughly 600 bytes, below the 1785-byte J1939 limit.
+
+\subsection{Interpretation}
+Latency is governed by the packet count $N$ through Eq.~\eqref{eq:fit}; the pacing sets the cost per packet and the payload inflation sets $N$. Reducing latency therefore means reducing $N$: binary instead of hex encoding, no JSON wrapper, and ultimately single-frame commands. As a projection from Eq.~\eqref{eq:fit}, binary-encoding the same 10-byte command without the JSON wrapper would shrink the wire payload from 128 to roughly 24 bytes, cutting it from 19 to about 4 transport packets and the latency from 958\,ms to about 180\,ms; authenticating the command inside a single frame removes the BAM transport altogether, leaving only the two UART hops and one frame time, a few milliseconds in total. It does \emph{not} mean choosing a faster cipher: on the host, at about $0.1\%$ of the budget, the cipher's contribution is negligible. Whether this holds on the ECU itself is not measured here, although the ESP32 provides an AES hardware accelerator~\cite{EspressifESP32TRM}.
+
+\section{Discussion}
+\label{sec:disc}
+
+\subsection{Security limitations of the measured prototype}
+Several weaknesses bound any security claim. The application layer uses AES in ECB mode without an integrity tag, which leaks equality of plaintext blocks and provides no tamper detection; a move to an authenticated-encryption mode such as AES-GCM~\cite{NIST2007GCM}, or a dedicated MAC, is required for any real use. The message counter is tracked but old counters are not actively rejected, so replay protection is incomplete. The group key exchange is the most serious weakness. Its first round follows Burmester--Desmedt~\cite{Burmester1994Secure}, but in the second round each node broadcasts $t_i = g^{x_i x_{i+1}}$ and the group key is the product of all $t_i$. Because every $t_i$ is sent in clear, a purely passive listener on the bus can compute the key; the original protocol avoids this by broadcasting $X_i = (z_{i+1}/z_{i-1})^{x_i}$ instead. The exchange is also unauthenticated, so an active attacker can mount a man-in-the-middle attack, and it uses the 768-bit Oakley Group~1 prime, which is too small. The fix is the correct second round inside an authenticated group key agreement over X25519 or a group of at least 2048 bits. The measured prototype therefore provides no confidentiality against an attacker present during key exchange. These shortcomings do not affect the latency measurements, but they make the redesign below necessary rather than optional.
+
+\subsection{Implications for secure CAN design}
+The latency decomposition argues directly for a different architecture when commands are short and latency-sensitive. Rather than encrypting a JSON command and fragmenting it across dozens of transport frames, a security-critical command should be authenticated \emph{inside} a single Classical CAN frame using a truncated MAC and a freshness counter, in the manner standardized by AUTOSAR SecOC~\cite{AUTOSAR2020SecOC} and demonstrated with millisecond-scale latency by vatiCAN~\cite{Nurnberger2016vatiCAN} and the broadcast-authentication line of work~\cite{VanHerrewege2011CANAuth,Groza2013Efficient,Groza2017LiBrA}. Such a design removes the transport entirely for the common case, which Eq.~\eqref{eq:fit} shows accounts for more than $98\%$ of the latency. The multi-frame encrypted path remains useful for infrequent bulk operations---distributing a rotated group key or transferring diagnostic data---where a one-second latency is acceptable, provided payloads are binary-encoded to minimize the packet count; the BAM spacing itself is set by J1939-21 and cannot be removed while staying compliant (later revisions of J1939-21 updated the BAM inter-packet timing, so the minimum should be checked against the edition a product targets), whereas the connection-mode transport (RTS/CTS) is flow-controlled by the receiver and allows faster peer-to-peer transfers.
+Moving the cipher onto the ESP32 is also worthwhile: with the ESP32's AES accelerator~\cite{EspressifESP32TRM}, on-device encryption is expected to stay far below the transport cost while eliminating the host PC, lowering cost and attack surface; this expectation still needs to be measured. Higher-bandwidth buses such as CAN~FD~\cite{Hartwich2012CANFD} would further cut $N$ by carrying more bytes per frame.
+
+\subsection{Threats to validity}
+Our measurements are from a single four-node bench bus on an idle network, with 50 messages per payload size and host-side timestamps rather than a logic analyzer; latency under contention, with many nodes arbitrating, would add bus-access delay that our idle-bus figures exclude, although the transport pacing would still dominate. The wire-time term in Fig.~\ref{fig:break} is computed rather than measured and is deliberately treated as an upper-bound sanity check, not as a precise value. Cryptographic cost was measured on the host PC, not on the ESP32, so it bounds the host design only. The monitor node is a passive attacker model; no attack was executed, so the security analysis of Section~\ref{sec:disc} is analytical. J1939 is a heavy-vehicle protocol; passenger-car ECUs such as immobilizers more commonly use ISO~15765-2~\cite{ISO15765}, whose separation time is negotiated by the receiver and can be far below 50\,ms, so the absolute numbers transfer to heavy vehicles more directly than to passenger cars. Finally, the absolute latencies reflect this particular firmware's 50\,ms pacing constant and its 100\,Hz scheduler tick; the \emph{linear law} of Eq.~\eqref{eq:fit}, and the conclusion that transport dominates cryptography, are the transferable findings, and both follow from the structure of BAM transport rather than from our specific constant.
+
+\section{Conclusion}
+\label{sec:conc}
+We built an open, low-cost testbed for encrypted, group-keyed anti-theft messaging on Classical CAN, and used it to answer a single question with real hardware: for this design, latency is set by the J1939 transport layer and by payload inflation, not by cryptography. End-to-end latency is linear in the transport-packet count, with residuals within $\pm2$\,ms and a slope that matches the BAM inter-packet gap, while host-side cryptography and processing stay below about 1\,ms, about $0.1\%$ of the budget. The practical lesson is that securing short CAN commands should focus on keeping them in a single authenticated frame rather than on cipher choice, reserving multi-frame encrypted transport for infrequent bulk transfers. Future work will measure on-device cryptography, implement the single-frame SecOC-aligned path on the ESP32, replace the key exchange with an authenticated group agreement, add AES-GCM and strict replay rejection, and extend the measurements to a loaded bus and to CAN~FD. The platform, firmware, host software, and data will be released publicly to make these comparisons reproducible.
+
+
+\balance
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
